@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""unipi-vpn: keep the SonicWall Connect Tunnel (startct) connected, headless.
+
+  unipi-vpn up | down | restart | toggle     control the background service (systemd --user)
+  unipi-vpn status [--json]                  exit 0 up, 1 down, 2 degraded/connecting
+  unipi-vpn enable | disable                 start at login / do not
+  unipi-vpn logs                             follow the service log
+  unipi-vpn password                         store the password in the keyring (--stdin to read it from stdin)
+  unipi-vpn forget                           remove the stored password
+  unipi-vpn profile [list|add|delete]        manage the Connect Tunnel profile (service must be stopped)
+  unipi-vpn esp [on|off]                     skip the ESP/UDP-4500 probe (saves ~2 s if UDP 4500 is blocked)
+  unipi-vpn doctor                           check dependencies, credentials and configuration
+  unipi-vpn verbose [on|off]                 per-phase timings in the service log (journalctl --user -u unipi-vpn)
+  unipi-vpn run                              log in in the foreground (Ctrl-C disconnects)
+  unipi-vpn daemon                           what the service runs (login, watchdog, resume fix)
+  unipi-vpn dry-run | scrub-logs | install | --version
+
+The client's own "connected" is never trusted: a probe through the tunnel decides. Configuration is
+~/.config/unipi-vpn/config (key=value): profile, username, probe=host:port (a host reachable only through
+the VPN; without it the check is just "a tun interface is up"), gateway=host:port, verbose, repark,
+login_timeout. Each also has an UNIPI_VPN_<KEY> environment override where noted in the source.
+Password: the keyring (secret-tool, service unipi-vpn) or ~/.config/unipi-vpn/password (mode 600);
+it is never on a command line.
+"""
+import json, os, pty, re, select, shutil, signal, socket, stat, subprocess, sys, time
+from pathlib import Path
+
+VERSION = "1.0.0"
+PROFILE = None            # resolved right after conf() is defined
+KR_SERVICE = os.environ.get("UNIPI_VPN_KEYRING_SERVICE", "unipi-vpn")   # keyring attribute (tests use another)
+STARTCT = os.environ.get("UNIPI_VPN_STARTCT", "startct")
+HOME = Path.home()
+CONF = HOME / ".config/unipi-vpn/config"
+LOGDIR = HOME / ".sonicwall/AventailConnect/library/logs"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "unipi-vpn"
+STATE = RUN / "state.json"
+UNIT = "unipi-vpn.service"
+HEARTBEAT, FAILS, GAP = int(os.environ.get('UNIPI_VPN_HEARTBEAT') or 0) or 300, 2, 15  # slow safety-net probe (s)
+BACKOFF = (5, 10, 30, 60)
+LOGIN_TIMEOUT = 40  # s: a healthy connect takes 3-10 s; a client stuck longer (e.g. gateway answering HTTP instead of the tunnel protocol) is restarted
+REPARK = 300      # s: replace a parked client before the gateway expires its logon session (it dies somewhere between ~6 and ~12 min)
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+SELF = Path(__file__).resolve()
+
+
+def log(*a):
+    print(time.strftime("%F %T"), *a, flush=True)
+
+
+# ---------- verbose timings (off by default; `unipi-vpn verbose on`, or UNIPI_VPN_VERBOSE=1) ----------
+_V = {"t0": None, "last": None, "phases": []}
+
+
+def verbose():
+    return os.environ.get("UNIPI_VPN_VERBOSE") == "1" or (conf("verbose") or "").lower() in ("1", "on", "true", "yes")
+
+
+def vstart(label):
+    """Start a timed sequence (connect / disconnect). No-op unless verbose."""
+    if not verbose():
+        _V["t0"] = None
+        return
+    now = time.time()
+    _V.update(t0=now, last=now, phases=[])
+    log(f"[v] ---- {label} ----")
+
+
+def vphase(name, extra=""):
+    """Log a milestone: total elapsed since vstart and delta since the previous milestone."""
+    if _V["t0"] is None:
+        return
+    now = time.time()
+    dt, total = now - _V["last"], now - _V["t0"]
+    _V["last"] = now
+    _V["phases"].append((name, dt))
+    log(f"[v] +{total:6.2f}s (+{dt:5.2f}s) {name} {extra}".rstrip())
+
+
+def vsummary():
+    """Print the phases ranked by time spent, then end the sequence."""
+    if _V["t0"] is None:
+        return
+    total = max(time.time() - _V["t0"], 1e-9)
+    log(f"[v] summary: {total:.2f}s total, slowest first")
+    for name, dt in sorted(_V["phases"], key=lambda p: -p[1]):
+        log(f"[v]   {dt:6.2f}s {100 * dt / total:3.0f}%  {name}")
+    _V["t0"] = None
+
+
+def conf(key, default=None):
+    try:
+        for l in CONF.read_text().splitlines():
+            k, _, v = l.partition("=")
+            if k.strip() == key and v.strip():
+                return v.strip()
+    except OSError:
+        pass
+    return default
+
+
+PROFILE = os.environ.get("UNIPI_VPN_PROFILE") or conf("profile") or "Unipi Connect"
+
+
+def set_conf(key, value):
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lines = [l for l in CONF.read_text().splitlines() if l.partition("=")[0].strip() != key]
+    except OSError:
+        lines = []
+    CONF.write_text("\n".join(lines + [f"{key}={value}"]) + "\n")
+
+
+def probe_target():
+    return os.environ.get("UNIPI_VPN_PROBE") or conf("probe") or "iface:tun"
+
+
+def tun_up():
+    """No probe host configured: healthy means a tun/tap interface exists and is not down."""
+    try:
+        for n in os.listdir("/sys/class/net"):
+            if n.startswith(("tun", "tap")):
+                if (Path("/sys/class/net") / n / "operstate").read_text().strip() != "down":
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def probe(target, timeout=4):
+    return tun_up() if target == "iface:tun" else tcp(target, timeout)
+
+
+def tcp(target, timeout=4):
+    try:
+        h, _, p = target.rpartition(":")
+        socket.create_connection((h, int(p)), timeout).close()
+        return True
+    except Exception:
+        return False
+
+
+def gateway_ok():
+    return tcp(os.environ.get("UNIPI_VPN_GATEWAY") or conf("gateway", "access.unipi.it:443"))
+
+
+def notify(msg):
+    if shutil.which("notify-send") and os.environ.get("UNIPI_VPN_NOTIFY", "1") == "1":
+        subprocess.run(["notify-send", "-a", "unipi-vpn", "-i", "network-vpn-symbolic", "Unipi VPN", msg],
+                       stderr=subprocess.DEVNULL)
+
+
+def set_state(state, **kw):
+    RUN.mkdir(parents=True, exist_ok=True)
+    d = dict(state=state, since=time.time(), pid=os.getpid(), **kw)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    tmp.replace(STATE)
+
+
+# ---------- credentials ----------
+def password():
+    if shutil.which("secret-tool"):
+        r = subprocess.run(["secret-tool", "lookup", "service", KR_SERVICE], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip("\n")
+    p = HOME / ".config/unipi-vpn/password"
+    if p.exists():
+        if stat.S_IMODE(p.stat().st_mode) & 0o077:
+            raise SystemExit(f"{p} must not be readable by others: chmod 600 {p}")
+        return p.read_text().split("\n")[0]
+    raise SystemExit("no password: run `unipi-vpn password`")
+
+
+def username():
+    if os.environ.get("UNIPI_VPN_USER") or conf("username"):
+        return os.environ.get("UNIPI_VPN_USER") or conf("username")
+    try:
+        x = (HOME / ".sonicwall/AventailConnect/config/profiles.xml").read_text()
+        m = re.search(r"<name>%s</name>.*?<username>([^<]+)</username>" % re.escape(PROFILE), x, re.S)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    raise SystemExit("no username: run setup.sh, or put username=... in ~/.config/unipi-vpn/config")
+
+
+def scrub_logs():
+    n = 0
+    for f in LOGDIR.glob("*Connect.log*"):
+        t = f.read_text(errors="replace")
+        new = re.sub(r"(--password2?,\s*)[^\],\s]+", r"\1***", t)
+        if new != t:
+            f.write_text(new)
+            n += 1
+        f.chmod(0o600)
+    print(f"scrubbed {n} log file(s); logs are now private (mode 600)")
+
+
+# ---------- client process ----------
+class Client:
+    """startct in a pty; answers its prompts. Never trusts it to be connected."""
+
+    def __init__(self, user, pw, dry=False):
+        self.user, self.pw, self.dry, self.buf = user, pw, dry, b""
+        self.pid, self.fd = pty.fork()
+        self.first = False            # has any output been seen (for timings)
+        if self.pid == 0:
+            os.environ["JAVA_TOOL_OPTIONS"] = (os.environ.get("JAVA_TOOL_OPTIONS", "") +
+                " -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -XX:-UsePerfData -Djava.awt.headless=true").strip()
+            os.execvp(STARTCT, [STARTCT, "--mode", "console", "--connect", "--name", PROFILE])
+
+    def pump(self, timeout=1.0):
+        """Read and answer prompts. Returns False if the client exited, 'unknown' on a prompt we can't answer."""
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if r:
+            try:
+                d = os.read(self.fd, 4096)
+            except OSError:
+                return False
+            if not d:
+                return False
+            self.buf += d
+            if not self.first:
+                self.first = True
+                vphase("client first output (JVM up)")
+        tail = ANSI.sub(b"", self.buf).decode(errors="replace").rstrip(" ")[-300:]
+        if not re.search(r"[:?]\s*$", tail):
+            return True
+        a = kind = None
+        if re.search(r"choice \[\d\]:\s*$", tail):
+            a, kind = "1", "banner/choice"
+        elif self.dry:
+            print("--- next prompt (dry run) ---\n" + tail.strip()[-200:])
+            return "unknown"
+        elif re.search(r"(user ?name|user ?id|login)[^\n]*:\s*$", tail, re.I):
+            a, kind = self.user, "username"
+        elif re.search(r"password[^\n]*:\s*$", tail, re.I):
+            a, kind = self.pw, "password"
+        else:
+            log("unknown prompt:", tail.strip()[-120:].replace("\n", " "))
+            return "unknown"
+        os.write(self.fd, (a + "\r").encode())
+        self.buf = b""
+        vphase(f"answered {kind} prompt (time since previous step = client/server latency)")
+        return True
+
+    def alive(self):
+        try:
+            return os.waitpid(self.pid, os.WNOHANG) == (0, 0)
+        except ChildProcessError:
+            return False
+
+    def stop(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(self.pid, sig)
+            except ProcessLookupError:
+                break
+            for _ in range(10):                  # up to 1 s for it to exit
+                time.sleep(0.1)
+                try:
+                    os.killpg(self.pid, 0)
+                except ProcessLookupError:
+                    break
+            else:
+                continue
+            break
+        try:
+            os.waitpid(self.pid, os.WNOHANG)
+            os.close(self.fd)
+        except OSError:
+            pass
+        kill_strays()
+
+
+def kill_strays():
+    """A client orphaned by suspend/crash keeps the tunnel half-open: kill our own SnwlConnect java."""
+    me = os.getuid()
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit() or int(p.name) == os.getpid():
+            continue
+        try:
+            if p.stat().st_uid != me:
+                continue
+            cmd = (p / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if cmd and cmd[0].endswith(b"java") and any(a.endswith(b"SnwlConnect.jar") for a in cmd):
+            try:
+                os.kill(int(p.name), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+# ---------- daemon ----------
+def skew():
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+def daemon():
+    stop = []
+    want = [os.environ.get("UNIPI_VPN_STANDBY") != "1"]     # connected wanted? else: parked at the banner
+    wk_r, wk_w = os.pipe()
+    def poke(fn):
+        def h(*_):
+            fn(); os.write(wk_w, b"x")
+        return h
+    for s_ in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s_, poke(lambda: stop.append(1)))
+    signal.signal(signal.SIGUSR1, poke(lambda: want.__setitem__(0, True)))
+    signal.signal(signal.SIGUSR2, poke(lambda: want.__setitem__(0, False)))
+    target = probe_target()
+    try:
+        user, pw = username(), password()
+    except SystemExit as e:
+        set_state("needs-credentials", reason=str(e))
+        log(e)
+        sys.exit(0)           # exit 0: systemd does not retry
+    log("daemon start; probe target", target)
+    fails = attempt = 0
+    quick_retry = True            # one immediate retry per outage before the backoff applies
+    cl = None
+    mon = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while not stop:
+            if not want[0]:
+                # standby: keep a client parked at the acceptable-use banner (JVM already started,
+                # network detected) so `up` only has to answer it. Costs one idle JVM, no polling.
+                set_state("standby", target=target)
+                while not stop and not want[0]:
+                    if cl is None:
+                        if not gateway_ok():
+                            select.select([wk_r], [], [], 10); continue
+                        cl = Client(user, pw); log("parked client pid", cl.pid); vphase("parked client spawned")
+                        cl.parked_at = time.time()
+                    repark = float(os.environ.get("UNIPI_VPN_REPARK") or conf("repark") or REPARK)
+                    left = repark - (time.time() - cl.parked_at)
+                    if left <= 0:
+                        log(f"re-parking: client is {repark:.0f}s old (gateway session would expire)")
+                        cl.stop(); cl = None
+                        continue
+                    r, _, _ = select.select([cl.fd, wk_r, mon.stdout], [], [], left)
+                    if mon.stdout in r:
+                        if b"PrepareForSleep" in os.read(mon.stdout.fileno(), 4096):
+                            cl.stop(); cl = None; log("resume: parked client dropped"); continue
+                    if wk_r in r:
+                        os.read(wk_r, 100)
+                    if cl.fd in r:
+                        try:
+                            d = os.read(cl.fd, 4096)
+                        except OSError:
+                            d = b""
+                        cl.buf = (cl.buf + d)[-2000:]
+                        if not cl.first:
+                            cl.first = True
+                            vphase("parked client at banner (JVM up)"); vsummary()
+                        if not d:
+                            cl.stop(); cl = None; log("parked client died"); select.select([wk_r], [], [], 30)
+                continue
+            set_state("connecting", target=target)
+            vstart("connect")
+            while not stop and not gateway_ok():
+                set_state("waiting-network", target=target)
+                time.sleep(3)
+            vphase("gateway reachable (network check)")
+            if stop:
+                break
+            used_parked = cl is not None
+            if cl is None:
+                cl = Client(user, pw)
+                log("client started pid", cl.pid)
+                vphase("fresh client spawned (no parked client)")
+            else:
+                cl.user, cl.pw = user, pw
+                log("using parked client pid", cl.pid)
+                vphase("parked client picked up")
+            t0, ok, last, sk, why, pf, pdur = time.time(), False, 0, skew(), None, 0, []
+            while not stop:
+                # sleep until the client speaks, logind reports a resume, or the heartbeat is due
+                wait = 0.5 if not ok else max(1, HEARTBEAT - (time.time() - last))
+                r, _, _ = select.select([cl.fd, mon.stdout, wk_r], [], [], wait)
+                if wk_r in r:
+                    os.read(wk_r, 100)
+                if not want[0]:
+                    why = "disconnect requested"
+                    break
+                if mon.stdout in r:
+                    line = os.read(mon.stdout.fileno(), 4096).decode(errors="replace")
+                    if "PrepareForSleep" in line and "false" in line:
+                        why = "resume from suspend (logind)"
+                        break
+                r = cl.pump(0)
+                if r is False:
+                    why = "client exited"
+                    break
+                if r == "unknown":
+                    why = "unknown prompt"
+                    break
+                now = time.time()
+                if skew() - sk > GAP:           # fallback if logind said nothing
+                    why = "resume from suspend"
+                    break
+                sk = skew()
+                if not ok and now - t0 > float(os.environ.get("UNIPI_VPN_LOGIN_TIMEOUT") or conf("login_timeout") or LOGIN_TIMEOUT):
+                    why = "login timeout"
+                    break
+                if now - last < (0.5 if not ok else HEARTBEAT) - 0.25:
+                    continue
+                last = now
+                tp = time.time()
+                alive_now = probe(target)
+                pdt = time.time() - tp
+                if alive_now:
+                    fails = 0
+                    if not ok:
+                        ok, attempt, quick_retry = True, 0, True
+                        set_state("up", target=target)
+                        log("UP"); notify("VPN connected")
+                        vphase("tunnel probe succeeded (UP)", f"[probe {pdt:.2f}s; {pf} failed probes before, durations {pdur}]")
+                        vsummary()
+                else:
+                    fails += 1
+                    if not ok:
+                        pf += 1; pdur.append(round(pdt, 2))
+                    if ok:
+                        set_state("degraded", target=target, fails=fails)
+                        last = now - HEARTBEAT + 10   # re-check soon, not in 5 minutes
+                        if fails >= FAILS:
+                            why = f"probe failed {fails}x"
+                            break
+            if why == "disconnect requested":
+                vstart("disconnect")
+            if cl:
+                cl.stop(); cl = None
+                vphase("client stopped")
+            if stop:
+                break
+            if why == "disconnect requested":
+                log("standby"); notify("VPN disconnected"); vphase("standby entered"); continue
+            log("restarting:", why)
+            if used_parked and not ok and why == "client exited" and time.time() - t0 < 60:
+                log("parked client failed (stale gateway session); retrying at once with a fresh client")
+                used_parked = False
+                continue
+            if why == "login timeout" and not ok and quick_retry:
+                log("login stuck; retrying at once with a fresh client")
+                quick_retry = False
+                continue
+            if ok:
+                notify(f"VPN lost ({why}); reconnecting")
+            if why.startswith("resume"):
+                time.sleep(2)                    # let the network come back; gateway_ok() waits for it
+            else:
+                d = BACKOFF[min(attempt, len(BACKOFF) - 1)]
+                attempt += 1
+                set_state("backoff", target=target, retry_in=d, reason=why)
+                for _ in range(d):
+                    if stop or not want[0]:
+                        break
+                    time.sleep(1)
+            fails = 0
+    finally:
+        if cl:
+            cl.stop()
+        mon.kill()
+        set_state("down")
+        log("daemon stop")
+
+
+# ---------- user commands ----------
+def sctl(*a, check=False):
+    return subprocess.run(["systemctl", "--user", *a], capture_output=True, text=True)
+
+
+def active():
+    return sctl("is-active", UNIT).stdout.strip() == "active"
+
+
+def status(as_json):
+    st = {}
+    try:
+        st = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        pass
+    svc = active()
+    target = probe_target()
+    live = bool(target and probe(target, 3))
+    state = st.get("state", "down") if svc else "down"
+    if svc and state == "up" and not live:
+        state = "degraded"
+    if not svc and live:
+        state = "up-external"       # connected by something else (the GUI client)
+    code = 0 if state in ("up", "up-external") else 1 if state in ("down", "standby") else 2
+    out = dict(state=state, service=svc, probe=target, reachable=live,
+               since=st.get("since") if svc else None, reason=st.get("reason"))
+    if as_json:
+        print(json.dumps(out))
+    else:
+        age = f" for {int(time.time() - out['since'])}s" if out["since"] else ""
+        print(f"{state}{age}  (probe {target}: {'reachable' if live else 'unreachable'}; service {'on' if svc else 'off'})")
+    return code
+
+
+def signal_service(sig):
+    pid = int(sctl("show", "-p", "MainPID", "--value", UNIT).stdout.strip() or 0)
+    if pid:
+        os.kill(pid, sig)
+    return pid
+
+
+def up(wait=True, timeout=180):
+    """Connect; with wait, exit 0 only once the tunnel is really up (the GUI button needs that)."""
+    if active():
+        try:
+            st = json.loads(STATE.read_text())
+        except (OSError, ValueError):
+            st = {}
+        if st.get("state") == "standby":
+            signal_service(signal.SIGUSR1)
+        r = subprocess.CompletedProcess([], 0)
+    else:
+        r = sctl("start", UNIT)
+    if r.returncode:
+        print(r.stderr.strip(), file=sys.stderr)
+        return 1
+    if not wait:
+        return 0
+    tv = time.time()
+    end = tv + timeout
+    while time.time() < end:
+        try:
+            st = json.loads(STATE.read_text())
+        except (OSError, ValueError):
+            st = {}
+        pid = sctl("show", "-p", "MainPID", "--value", UNIT).stdout.strip()
+        if st.get("pid") == int(pid or 0):
+            if st["state"] == "up":
+                if verbose():
+                    print(f"[v] up(): signalled -> state up after {time.time() - tv:.2f}s", file=sys.stderr)
+                return 0
+            if st["state"] == "needs-credentials":
+                print("needs credentials", file=sys.stderr); notify("VPN: no password stored"); return 1
+        elif not active():
+            return 1
+        time.sleep(0.25)
+    print("timed out waiting for the tunnel", file=sys.stderr)
+    return 1
+
+
+def install():
+    unit = HOME / ".config/systemd/user" / UNIT
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(f"""[Unit]
+Description=Unipi VPN (SonicWall Connect Tunnel, headless)
+After=network-online.target
+
+[Service]
+ExecStart={SELF} daemon
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
+""")
+    sctl("daemon-reload")
+    print(f"installed {unit}")
+
+
+def run_fg():
+    user, pw = username(), password()
+    cl = Client(user, pw)
+    target = probe_target()
+    try:
+        while True:
+            r = cl.pump(1.0)
+            if r is False:
+                break
+            if r == "unknown":
+                print("[unipi-vpn] unknown prompt; run startct by hand"); break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cl.stop()
+
+
+# ---------- setup helpers (also used by setup.sh) ----------
+PROPS = HOME / ".sonicwall/AventailConnect/config/avconnect.properties"
+
+
+def cmd_password():
+    import getpass
+    if "--stdin" in sys.argv:
+        pw = sys.stdin.readline().rstrip("\n")
+    else:
+        pw = getpass.getpass(f"SonicWall password for {conf('username') or 'your account'} (hidden): ")
+        if pw != getpass.getpass("again: "):
+            print("passwords differ, nothing stored"); return 1
+    if not pw:
+        print("empty password, nothing stored"); return 1
+    if shutil.which("secret-tool"):
+        r = subprocess.run(["secret-tool", "store", "--label=unipi-vpn", "service", KR_SERVICE],
+                           input=pw, text=True, capture_output=True)
+        if r.returncode == 0:
+            (HOME / ".config/unipi-vpn/password").unlink(missing_ok=True)
+            print("password stored in the keyring"); return 0
+        print("keyring unavailable (" + (r.stderr.strip() or "failed") + "); using a mode-600 file instead")
+    f = HOME / ".config/unipi-vpn/password"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as h:
+        h.write(pw + "\n")
+    print(f"password stored in {f} (mode 600)"); return 0
+
+
+def cmd_forget():
+    if shutil.which("secret-tool"):
+        subprocess.run(["secret-tool", "clear", "service", KR_SERVICE], capture_output=True)
+    (HOME / ".config/unipi-vpn/password").unlink(missing_ok=True)
+    print("stored password removed"); return 0
+
+
+def cmd_esp():
+    a = sys.argv[2] if len(sys.argv) > 2 else None
+    lines = PROPS.read_text().splitlines() if PROPS.exists() else []
+    cur = [l for l in lines if l.startswith("ESP=")]
+    if a in ("on", "off"):
+        lines = [l for l in lines if not l.startswith("ESP=")]
+        if a == "off":
+            lines.append("ESP=false")
+        PROPS.parent.mkdir(parents=True, exist_ok=True)
+        PROPS.write_text("\n".join(lines) + "\n")
+        print("ESP probe", "skipped (ESP=false)" if a == "off" else "default"); return 0
+    print("ESP probe", "skipped (ESP=false)" if cur and cur[0].strip() == "ESP=false" else "default")
+    return 0
+
+
+def cmd_profile():
+    a = sys.argv[2] if len(sys.argv) > 2 else "list"
+    if active():
+        print("stop the service first (`unipi-vpn down --stop`): the client allows one instance"); return 1
+    base = [STARTCT, "--mode", "console"]
+    if a == "list":
+        return subprocess.call(base + ["--listprofiles"])
+    opts = dict(zip(sys.argv[3::2], sys.argv[4::2]))
+    if a == "add":
+        need = {"--name": PROFILE, "--server": opts.get("--server"), "--realm": opts.get("--realm"),
+                "--username": opts.get("--username") or conf("username")}
+        if not all(need.values()):
+            print("usage: unipi-vpn profile add --server HOST --realm GROUP [--name N] [--username U]"); return 64
+        return subprocess.call(base + ["--addprofile"] + [x for k, v in need.items() for x in (k, v)])
+    if a == "delete":
+        return subprocess.call(base + ["--deleteprofile", "--name", opts.get("--name", PROFILE)])
+    print(__doc__); return 64
+
+
+def cmd_doctor():
+    ok = True
+    def chk(good, label, hint=""):
+        nonlocal ok
+        print(("  ok   " if good else "  FAIL ") + label + ("" if good else "  -> " + hint))
+        ok = ok and good
+    chk(sys.version_info >= (3, 8), "python3 >= 3.8", "install python3")
+    st = shutil.which(STARTCT)
+    chk(bool(st), f"Connect Tunnel client ({STARTCT})", "run setup.sh (it downloads the client from SonicWall)")
+    j = shutil.which("java")
+    ver = ""
+    if j:
+        r = subprocess.run([j, "-version"], capture_output=True, text=True)
+        ver = (r.stderr or r.stdout).splitlines()[0] if (r.stderr or r.stdout) else ""
+    chk(bool(j), "java: " + (ver or "missing"), "install a JRE >= 11 (e.g. openjdk-17-jre / java-17-openjdk)")
+    chk(bool(shutil.which("secret-tool")), "secret-tool (keyring)", "install libsecret-tools / libsecret; otherwise a mode-600 file is used")
+    chk(bool(shutil.which("systemctl")) and subprocess.run(["systemctl", "--user", "is-system-running"],
+        capture_output=True).returncode in (0, 1), "systemd --user", "no systemd: use `unipi-vpn run` in a terminal/tmux")
+    chk(bool(conf("username")) or bool(os.environ.get("UNIPI_VPN_USER")), "username in " + str(CONF), "run setup.sh or add username=...")
+    pw = subprocess.run(["secret-tool", "lookup", "service", KR_SERVICE], capture_output=True) if shutil.which("secret-tool") else None
+    chk(bool(pw and pw.stdout) or (HOME / ".config/unipi-vpn/password").exists(), "password stored", "run `unipi-vpn password`")
+    try:
+        x = (HOME / ".sonicwall/AventailConnect/config/profiles.xml").read_text()
+        chk(f"<name>{PROFILE}</name>" in x, f"profile '{PROFILE}' exists", "unipi-vpn profile add ...")
+    except OSError:
+        chk(False, f"profile '{PROFILE}' exists", "run setup.sh (or start the client once)")
+    chk(gateway_ok(), "gateway reachable (" + (conf("gateway") or "access.unipi.it:443") + ")", "check your internet connection")
+    print("all good" if ok else "problems found"); return 0 if ok else 1
+
+
+def main():
+    c = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if c in ("-h", "--help", "help"):
+        print(__doc__); return 0
+    if c in ("--version", "version"):
+        print(VERSION); return 0
+    if c == "password":
+        return cmd_password()
+    if c in ("forget", "clear-password"):
+        return cmd_forget()
+    if c == "esp":
+        return cmd_esp()
+    if c == "profile":
+        return cmd_profile()
+    if c == "doctor":
+        return cmd_doctor()
+    if c == "daemon":
+        daemon(); return 0
+    if c == "run":
+        run_fg(); return 0
+    if c in ("dry-run", "--dry-run"):
+        cl = Client(None, None, dry=True)
+        t = time.time()
+        while time.time() - t < 60 and cl.pump(1.0) is True:
+            pass
+        cl.stop(); return 0
+    if c in ("scrub-logs", "--scrub-logs"):
+        scrub_logs(); return 0
+    if c == "install":
+        install(); return 0
+    if c == "verbose":
+        if len(sys.argv) > 2 and sys.argv[2] in ("on", "off"):
+            set_conf("verbose", "1" if sys.argv[2] == "on" else "0")
+        print("verbose", "on" if verbose() else "off")
+        return 0
+    if c == "status":
+        return status("--json" in sys.argv)
+    if not (HOME / ".config/systemd/user" / UNIT).exists():
+        install()
+    if c == "up":
+        return up("--no-wait" not in sys.argv)
+    elif c == "down":              # disconnect, keep a client parked for a fast `up`
+        if "--stop" in sys.argv or not active():
+            sctl("stop", UNIT)
+            return 0 if not active() else 1
+        signal_service(signal.SIGUSR2)
+        end = time.time() + 15
+        while time.time() < end:
+            try:
+                if json.loads(STATE.read_text()).get("state") == "standby":
+                    return 0
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.2)
+        return 1
+    elif c == "restart":
+        sctl("restart", UNIT)
+    elif c == "toggle":
+        sctl("stop" if active() else "start", UNIT)
+    elif c == "enable":
+        sctl("enable", UNIT)
+    elif c == "disable":
+        sctl("disable", UNIT)
+    elif c == "logs":
+        os.execvp("journalctl", ["journalctl", "--user", "-u", UNIT, "-f", "-n", "50"])
+    else:
+        print(__doc__); return 64
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
