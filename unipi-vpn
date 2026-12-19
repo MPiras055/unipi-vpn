@@ -518,7 +518,11 @@ def up(wait=True, timeout=180):
             st = {}
         if st.get("state") == "standby":
             signal_service(signal.SIGUSR1)
-        r = subprocess.CompletedProcess([], 0)
+            r = subprocess.CompletedProcess([], 0)
+        elif st.get("state") == "up" and not (probe_target() and probe(probe_target(), 3)):
+            r = sctl("restart", UNIT)       # degraded: the daemon thinks "up" but the tunnel is dead -> reconnect
+        else:
+            r = subprocess.CompletedProcess([], 0)
     else:
         r = sctl("start", UNIT)
     if r.returncode:
