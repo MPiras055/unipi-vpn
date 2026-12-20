@@ -42,6 +42,12 @@ Config: `~/.config/unipi-vpn/config` (`key=value`: `username`, `profile`, `probe
 
 No systemd? Use `unipi-vpn run` in a terminal/tmux. No keyring daemon (servers)? The password goes to `~/.config/unipi-vpn/password` (mode 600). Works without a display (the client is run headless).
 
+## Troubleshooting
+
+* **Dropped connection:** the service probes the tunnel every 30 s and reconnects on its own (backoff 5/10/30/60 s). Watch it with `unipi-vpn logs`. Set `probe=host:port` for a reliable check; the default only looks for a `tun` interface. Timings: `UNIPI_VPN_HEARTBEAT`, `UNIPI_VPN_RECHECK` (seconds).
+* **Anything odd:** `unipi-vpn doctor`; `unipi-vpn verbose on` adds per-phase timings to the log.
+* **After upgrading:** the systemd unit is refreshed on the next `unipi-vpn` control command, or run `unipi-vpn install` then `unipi-vpn restart`.
+
 ## Uninstall
 
 ```sh
@@ -56,6 +62,6 @@ Installed packages (java, libsecret-tools) are left alone.
 * Only one Connect Tunnel instance can run at a time: stop the service before using the vendor GUI/`startct` by hand.
 * The client's own "connected" is never trusted; a TCP probe through the tunnel decides.
 * The SonicWall client is proprietary and is never included in this repository; `setup.sh` fetches it from SonicWall's own download server.
-* Maintainers: `./release.sh` builds the tarball from the committed files; bump `VERSION` and `VERSION` in `unipi-vpn` together.
+* Maintainers: bump `VERSION` and `VERSION` in `unipi-vpn` together, add a `CHANGELOG.md` entry, then `./release.sh [--tag]` (needs a clean tree; runs the tests, builds the tarball and its `.sha256`). Tests: `python3 -m unittest discover -s tests`.
 * Licence: MIT (this repository only, not the SonicWall client).
 * Not affiliated with SonicWall or the University of Pisa.

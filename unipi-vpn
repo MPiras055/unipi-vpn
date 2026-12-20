@@ -25,7 +25,7 @@ it is never on a command line.
 import json, os, pty, re, select, shutil, signal, socket, stat, subprocess, sys, time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROFILE = None            # resolved right after conf() is defined
 KR_SERVICE = os.environ.get("UNIPI_VPN_KEYRING_SERVICE", "unipi-vpn")   # keyring attribute (tests use another)
 STARTCT = os.environ.get("UNIPI_VPN_STARTCT", "startct")
@@ -35,8 +35,10 @@ LOGDIR = HOME / ".sonicwall/AventailConnect/library/logs"
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "unipi-vpn"
 STATE = RUN / "state.json"
 UNIT = "unipi-vpn.service"
-HEARTBEAT, FAILS, GAP = int(os.environ.get('UNIPI_VPN_HEARTBEAT') or 0) or 300, 2, 15  # slow safety-net probe (s)
+HEARTBEAT, FAILS, GAP = int(os.environ.get('UNIPI_VPN_HEARTBEAT') or 0) or 30, 2, 15  # health probe interval (s)
+RECHECK = float(os.environ.get('UNIPI_VPN_RECHECK') or 10)   # s: re-probe delay after a failed health probe
 BACKOFF = (5, 10, 30, 60)
+LOG_KEEP_DAYS = 14   # client logs older than this are deleted when the daemon starts
 LOGIN_TIMEOUT = 40  # s: a healthy connect takes 3-10 s; a client stuck longer (e.g. gateway answering HTTP instead of the tunnel protocol) is restarted
 REPARK = 300      # s: replace a parked client before the gateway expires its logon session (it dies somewhere between ~6 and ~12 min)
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
@@ -107,7 +109,9 @@ def set_conf(key, value):
         lines = [l for l in CONF.read_text().splitlines() if l.partition("=")[0].strip() != key]
     except OSError:
         lines = []
-    CONF.write_text("\n".join(lines + [f"{key}={value}"]) + "\n")
+    tmp = CONF.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines + [f"{key}={value}"]) + "\n")
+    tmp.replace(CONF)
 
 
 def probe_target():
@@ -292,6 +296,17 @@ def kill_strays():
                 pass
 
 
+def prune_logs():
+    """The client never rotates its logs; drop the old ones so they cannot grow forever."""
+    cutoff = time.time() - LOG_KEEP_DAYS * 86400
+    for f in LOGDIR.glob("*Connect.log*"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+
+
 # ---------- daemon ----------
 def skew():
     return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
@@ -320,8 +335,10 @@ def daemon():
     fails = attempt = 0
     quick_retry = True            # one immediate retry per outage before the backoff applies
     cl = None
-    mon = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # logind resume events; without gdbus the clock-skew fallback in the loop still catches a resume
+    mon = subprocess.Popen(["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"] if shutil.which("gdbus")
+                           else ["sleep", "infinity"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    prune_logs()
     try:
         while not stop:
             if not want[0]:
@@ -425,7 +442,7 @@ def daemon():
                         pf += 1; pdur.append(round(pdt, 2))
                     if ok:
                         set_state("degraded", target=target, fails=fails)
-                        last = now - HEARTBEAT + 10   # re-check soon, not in 5 minutes
+                        last = now - HEARTBEAT + RECHECK   # re-check soon, not a full interval later
                         if fails >= FAILS:
                             why = f"probe failed {fails}x"
                             break
@@ -552,15 +569,14 @@ def up(wait=True, timeout=180):
     return 1
 
 
-def install():
-    unit = HOME / ".config/systemd/user" / UNIT
-    unit.parent.mkdir(parents=True, exist_ok=True)
-    unit.write_text(f"""[Unit]
+UNIT_TEXT = """[Unit]
 Description=Unipi VPN (SonicWall Connect Tunnel, headless)
+Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart={SELF} daemon
+ExecStart={self} daemon
 Restart=on-failure
 RestartSec=10
 KillMode=control-group
@@ -568,7 +584,24 @@ TimeoutStopSec=15
 
 [Install]
 WantedBy=default.target
-""")
+"""
+
+
+def unit_path():
+    return HOME / ".config/systemd/user" / UNIT
+
+
+def install(force=True):
+    """Write the user unit. Called with force=False before every control command: it only
+    rewrites the file when it is missing or stale (e.g. after an upgrade of this script)."""
+    unit, text = unit_path(), UNIT_TEXT.format(self=SELF)
+    try:
+        if not force and unit.read_text() == text:
+            return
+    except OSError:
+        pass
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(text)
     sctl("daemon-reload")
     print(f"installed {unit}")
 
@@ -686,6 +719,10 @@ def cmd_doctor():
         chk(f"<name>{PROFILE}</name>" in x, f"profile '{PROFILE}' exists", "unipi-vpn profile add ...")
     except OSError:
         chk(False, f"profile '{PROFILE}' exists", "run setup.sh (or start the client once)")
+    pt = probe_target()
+    chk(pt == "iface:tun" or bool(re.fullmatch(r"[^:\s]+:\d{1,5}", pt)), f"probe target '{pt}'", "use probe=host:port (or leave unset)")
+    chk(unit_path().exists() and unit_path().read_text() == UNIT_TEXT.format(self=SELF), "systemd unit up to date",
+        "run `unipi-vpn install`")
     chk(gateway_ok(), "gateway reachable (" + (conf("gateway") or "access.unipi.it:443") + ")", "check your internet connection")
     print("all good" if ok else "problems found"); return 0 if ok else 1
 
@@ -727,8 +764,7 @@ def main():
         return 0
     if c == "status":
         return status("--json" in sys.argv)
-    if not (HOME / ".config/systemd/user" / UNIT).exists():
-        install()
+    install(force=False)
     if c == "up":
         return up("--no-wait" not in sys.argv)
     elif c == "down":              # disconnect, keep a client parked for a fast `up`
